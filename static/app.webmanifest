@@ -1,0 +1,17 @@
+{
+  "name": "Мои объекты",
+  "short_name": "Объекты",
+  "shortcuts": [
+    { "name": "Задачи", "url": "/#tasks" },
+    { "name": "Новый объект", "url": "/#new" }
+  ],
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#F7F6F3",
+  "background_color": "#F7F6F3",
+  "icons": [
+    { "src": "/static/192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
