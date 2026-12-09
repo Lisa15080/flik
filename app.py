@@ -15,7 +15,7 @@ from integrations import integration
 
 app.register_blueprint(api)
 app.register_blueprint(integration)
-from identity import auth, roles, local, secure, password, identity_action, names
+from identity import auth, roles, local, secure, password, identity_action, names, invite_only
 
 app.add_url_rule("/api/auth/<action>", view_func=auth, methods=["POST"])
 buckets = defaultdict(deque)
@@ -29,7 +29,7 @@ def begin():
     if local:
         require(
             request.host.split(":")[0] in ("localhost", "127.0.0.1"),
-            "Для сетевой работы настройте APP_URL и SMTP",
+            "Для сетевой работы настройте APP_URL",
         )
     if request.method != "GET":
         require(request.headers.get("X-Rich") == "1")
@@ -109,6 +109,11 @@ def home():
     return send_from_directory("static", request.path.strip("/") or "index.html")
 
 
+@app.get("/api/auth/config")
+def auth_config():
+    return {"inviteOnly": invite_only}
+
+
 @app.get("/api/me")
 def me():
     u = g.user
@@ -168,7 +173,7 @@ def account(action):
         if action == "logout":
             r.delete_cookie("rich")
         return r
-    if action in ("invite", "email", "unbind", "bind", "role"):
+    if action in ("invite", "email", "unbind", "bind", "role", "issueReset"):
         return identity_action(action, d)
     if action in ("password", "delete"):
         require(
@@ -186,6 +191,7 @@ def account(action):
                 "update users set password=? where id=?", password(d["password"]), g.uid
             )
             run("delete from sessions where uid=? and id!=?", g.uid, g.sid)
+            run("delete from password_resets where uid=?", g.uid)
     elif action == "profile":
         first, last, name = names(d)
         require(len(json.dumps(d["settings"])) < 10000)

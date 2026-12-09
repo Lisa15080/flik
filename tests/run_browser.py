@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with tempfile.TemporaryDirectory() as path:
     os.environ.update(
+        AUTH_MODE="sms",
         DATA_DIR=path,
         APP_URL="http://127.0.0.1",
         SECURE_COOKIE="0",

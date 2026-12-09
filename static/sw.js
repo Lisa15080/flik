@@ -1,4 +1,4 @@
-const cache = "rich-3",
+const cache = "rich-4",
   assets = [
     "/",
     "index.html",

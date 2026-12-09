@@ -4,6 +4,7 @@ import pytest
 
 tmp = tempfile.TemporaryDirectory()
 os.environ.update(
+    AUTH_MODE="sms",
     DATA_DIR=tmp.name,
     APP_URL="http://localhost:8787",
     SECURE_COOKIE="0",
@@ -423,3 +424,55 @@ def test_legacy_migration():
     call(c, "account/logout", {})
     call(c, "auth/login", dict(phone="89998887766", password="MyPassword111"))
     assert call(c, "me")["id"] == "oldid"
+
+
+def test_invite_mode(monkeypatch, tmp_path):
+    import db, identity, importlib
+    mod = importlib.import_module('app')
+    monkeypatch.setattr(db, 'root', tmp_path)
+    monkeypatch.setattr(identity, 'invite_only', True)
+    monkeypatch.setattr(mod, 'invite_only', True)
+    monkeypatch.setattr(identity, 'local', False)
+    monkeypatch.setattr(identity, 'secure', True)
+    monkeypatch.setattr(mod, 'local', False)
+    def no_message(*args, **kwargs):
+        pytest.fail('Invitation mode must not send SMS or email')
+    monkeypatch.setattr(identity, 'sms', no_message)
+    monkeypatch.setattr(identity, 'email_code', no_message)
+    monkeypatch.setenv('CHIEF_SETUP_CODE', 'setup-' + 'a'*32)
+    monkeypatch.setenv('CHIEF_RECOVERY_CODE', 'recovery-' + 'b'*32)
+    monkeypatch.setenv('CHIEF_RECOVERY_PHONE', '+79990000001')
+    db.migrate()
+    buckets.clear()
+    def user(n, role, **kw):
+        return dict(first='Иван', last='Тест', phone=f'+7999000000{n}', password='MyPassword111', role=role, agency='Рич', **kw)
+    chief, manager, agent, outsider = [app.test_client() for _ in range(4)]
+    assert call(chief, 'auth/config')['inviteOnly']
+    call(chief, 'auth/register', user(1,'chief'), status=403)
+    call(chief, 'auth/register', user(1,'chief', setupCode='setup-'+'a'*32))
+    assert call(chief, 'me')['role']=='chief'
+    call(outsider, 'auth/register', user(4,'chief', setupCode='setup-'+'a'*32), status=403)
+    call(outsider, 'auth/register', user(4,'personal'), status=403)
+    code=call(chief,'account/invite',{'role':'manager'})['code']
+    call(manager,'auth/register', user(2,'manager',invite=code))
+    call(outsider,'auth/register',user(4,'manager',invite=code),status=400)
+    call(manager,'account/invite',{'role':'manager'},status=403)
+    code=call(manager,'account/invite',{'role':'agent'})['code']
+    call(agent,'auth/register',user(3,'agent',invite=code))
+    call(agent,'account/issueReset',{'phone':'+79990000002','old':'MyPassword111'},status=403)
+    call(manager,'account/issueReset',{'phone':'+79990000001','old':'MyPassword111'},status=403)
+    reset=call(manager,'account/issueReset',{'phone':'+79990000003','old':'MyPassword111'})['code']
+    req=dict(phone='+79990000003',code=reset,password='NewPassword123')
+    call(outsider,'auth/forgot',dict(req,code='x'*32),status=400)
+    call(outsider,'auth/forgot',req)
+    call(agent,'me',status=401)
+    call(outsider,'auth/forgot',req,status=400)
+    call(agent,'auth/login',user(3,'agent'),status=401)
+    call(agent,'auth/login',dict(user(3,'agent'),password='NewPassword123'))
+    assert call(agent,'me')['role']=='agent'
+    buckets.clear()
+    recovery=dict(phone='+79990000001',code='recovery-'+'b'*32,password='ChiefNew12345')
+    call(outsider,'auth/forgot',recovery)
+    call(chief,'me',status=401)
+    call(outsider,'auth/forgot',recovery,status=400)
+    call(chief,'auth/login',dict(user(1,'chief'),password='ChiefNew12345'))

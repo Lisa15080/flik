@@ -9,6 +9,7 @@ from db import root, token, now, digest, require, run, one, rows
 origin = os.getenv("APP_URL", "http://localhost:8787").rstrip("/")
 secure = os.getenv("SECURE_COOKIE", "0") == "1" or origin.startswith("https:")
 local = urlparse(origin).hostname in ["localhost", "127.0.0.1"] and not secure
+invite_only = os.getenv("AUTH_MODE", "invite").lower() != "sms"
 roles = {
     "chief": "Главный руководитель отдела продаж",
     "manager": "Руководитель отдела продаж",
@@ -176,6 +177,55 @@ def invitation(h, role):
     return i
 
 
+def bootstrap(d):
+    """Only one initial chief, even if the original chief is later deleted."""
+    expected = os.getenv("CHIEF_SETUP_CODE", "")
+    supplied = d.get("setupCode", "")
+    require(len(expected) >= 24 and not one("select key from auth_used where key='bootstrap'")
+            and not one("select id from users where role='chief'")
+            and isinstance(supplied, str) and secrets.compare_digest(digest(supplied.strip()), digest(expected)),
+            "Код создания руководителя неверный или уже использован", 403)
+    run("insert into auth_used values('bootstrap',?)", now())
+
+
+def recovery(d):
+    number = phone(d["phone"])
+    code = d.get("code", "").strip()
+    u = one("select * from users where phone=?", number)
+    require(u and len(code) >= 24, "Код восстановления неверный или истёк", 400)
+    reset = one("select * from password_resets where uid=? and expires>?", u["id"], now())
+    valid = reset and secrets.compare_digest(reset["hash"], digest(code))
+    if not valid and u["role"] == "chief":
+        expected = os.getenv("CHIEF_RECOVERY_CODE", "")
+        target = os.getenv("CHIEF_RECOVERY_PHONE", "")
+        key = "recovery:" + digest(expected)
+        valid = (len(expected) >= 24 and expected != os.getenv("CHIEF_SETUP_CODE")
+                 and target == number and secrets.compare_digest(digest(code), digest(expected))
+                 and not one("select key from auth_used where key=?", key))
+        if valid:
+            run("insert into auth_used values(?,?)", key, now())
+    require(valid, "Код восстановления неверный или истёк", 400)
+    run("update users set password=? where id=?", password(d["password"]), u["id"])
+    run("delete from password_resets where uid=?", u["id"])
+    run("delete from sessions where uid=?", u["id"])
+    run("delete from feeds where uid=?", u["id"])
+    run("delete from challenges where destination=? or destination=?", number, u["email"])
+    return {"ok": True, "reset": True}
+
+
+def issue_reset(d):
+    require(g.user["role"] in ("chief", "manager"))
+    require(check_password_hash(g.user["password"], d["old"]), "Неверный пароль", 400)
+    u = one("select * from users where phone=?", phone(d["phone"]))
+    require(u and u["agency"] and u["agency"] == g.user["agency"] and u["id"] != g.uid
+            and (g.user["role"] == "chief" and u["role"] in ("manager", "agent")
+                 or g.user["role"] == "manager" and u["role"] == "agent" and u["manager"] == g.uid),
+            "Сотрудник не найден в вашем отделе", 403)
+    code = secrets.token_hex(16)
+    run("insert or replace into password_resets values(?,?,?)", u["id"], digest(code), now()+3600)
+    return {"code": code}
+
+
 def create_account(d):
     require(
         not one(
@@ -207,7 +257,7 @@ def create_account(d):
         d["role"],
         agency,
         manager,
-        json.dumps({"sms": True}),
+        json.dumps({"sms": not invite_only}),
     )
     if d["role"] == "chief":
         run("insert into agencies values(?,?,?)", agency, d["agency"], uid)
@@ -227,6 +277,8 @@ def confirm(d):
     run("delete from challenges where id=?", ident)
     kind = row["kind"]
     p = json.loads(row["payload"])
+    if invite_only and kind in ("register", "registerMail", "reset", "resetMail", "bind", "email"):
+        abort(400, "Запросите новый код через актуальную форму")
     if kind == "register" and p["email"]:
         return challenge("registerMail", p["email"], p)
     if kind in ("register", "registerMail"):
@@ -291,8 +343,13 @@ def auth(action):
         require(
             role in ("personal", "chief", "manager", "agent"), "Неизвестная роль", 400
         )
+        if invite_only:
+            require(role != "personal", "Регистрация только для сотрудников агентства", 403)
+            require(not mail, "В режиме приглашений почта не требуется", 400)
         if role == "chief":
             require(agency, "Укажите название агентства", 400)
+            if invite_only:
+                bootstrap(d)
         if role in ("manager", "agent"):
             invitation(h, role)
         require(
@@ -300,20 +357,11 @@ def auth(action):
             "Телефон или почта уже используются",
             409,
         )
-        return challenge(
-            "register",
-            number,
-            dict(
-                first=first,
-                last=last,
-                role=role,
-                agency=agency,
-                invite=h,
-                phone=number,
-                email=mail,
-                hash=password(d["password"]),
-            ),
-        )
+        payload = dict(first=first, last=last, role=role, agency=agency, invite=h,
+                       phone=number, email=mail, hash=password(d["password"]))
+        if invite_only:
+            return create_account(payload)
+        return challenge("register", number, payload)
     if action == "login":
         user = d.get("phone", "").strip()
         u = (
@@ -332,6 +380,8 @@ def auth(action):
             else login(u["id"])
         )
     if action == "forgot":
+        if invite_only:
+            return recovery(d)
         number = phone(d["phone"])
         u = one("select * from users where phone=?", number)
         if not u:
@@ -341,6 +391,9 @@ def auth(action):
 
 
 def identity_action(action, d):
+    if action == "issueReset":
+        require(invite_only)
+        return issue_reset(d)
     if action == "invite":
         require(
             g.user["role"] == "chief"
@@ -348,7 +401,7 @@ def identity_action(action, d):
             or g.user["role"] == "manager"
             and d["role"] == "agent"
         )
-        code = secrets.token_hex(6).upper()
+        code = secrets.token_hex(16 if invite_only else 6).upper()
         run(
             "insert into invites values(?,?,?,?)",
             digest(code),
@@ -361,6 +414,11 @@ def identity_action(action, d):
     payload = dict(uid=g.uid, hash=g.user["password"])
     if action == "bind":
         require(not g.user["phone"])
+        if invite_only:
+            number = phone(d["phone"])
+            require(not one("select id from users where phone=?", number), "Номер уже занят", 409)
+            run("update users set phone=? where id=?", number, g.uid)
+            return {"profile": True}
         return challenge("bind", phone(d["phone"]), payload)
     if action == "role":
         require(
@@ -371,7 +429,11 @@ def identity_action(action, d):
         agency = manager = None
         role = d["role"]
         require(role in ("personal", "chief", "manager", "agent"))
+        if invite_only:
+            require(role != "personal", "Регистрация только для сотрудников агентства", 403)
         if role == "chief":
+            if invite_only:
+                bootstrap(d)
             require(d.get("agency", "").strip(), "Укажите название агентства", 400)
             agency = token()
             run(
@@ -399,6 +461,7 @@ def identity_action(action, d):
         require(g.user["twofa"] and g.user["phone"])
         return challenge("unbind", g.user["email"], payload)
     if action == "email":
+        require(not invite_only, "Почтовый сервис отключён", 400)
         require(not g.user["twofa"], "Сначала отключите прежнюю почту", 400)
         return challenge("email", validate_email(d["email"]), payload)
     abort(404)

@@ -31,13 +31,14 @@ def tick():
     with connect() as db:
         db.execute("delete from challenges where expires<=?", (now(),))
         db.execute("delete from invites where expires<=?", (now(),))
+        db.execute("delete from password_resets where expires<=?", (now(),))
         db.execute("delete from notices where at<?", (now() - 2592000,))
         for n in db.execute(
             "select notices.rowid as n,phone,kind,settings from notices join users on uid=users.id where sms=0 and at>?",
             (now() - 86400,),
         ).fetchall():
             s = json.loads(n["settings"])
-            if n["phone"] and s.get("sms") and n["kind"] not in s.get("mute", []):
+            if n["phone"] and s.get("sms") and n["kind"] not in s.get("mute", []) and (os.getenv("SMS_RU_API_ID") or os.getenv("AUTH_MODE", "invite").lower() == "sms"):
                 try:
                     sms(
                         n["phone"],

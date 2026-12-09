@@ -166,6 +166,7 @@ function theme(t) {
   document.documentElement.dataset.theme = ls.theme = t || "auto";
 }
 theme(ls.theme);
+let inviteOnly = true;
 let authStep,
   enteredPhone = "",
   mapView = ls.view === "map";
@@ -234,13 +235,14 @@ function auth(m = "login", step = null) {
             'required autocomplete="family-name"',
           ) +
           "</div>" +
-          '<div class="accountKind"><label><input type="radio" name="kind" value="personal" checked>Частное лицо</label><label><input type="radio" name="kind" value="agency">Агентство</label></div>' +
-          '<div class="stack" id="agency" hidden>' +
+          (inviteOnly ? '<input type="radio" name="kind" value="agency" checked hidden>' : '<div class="accountKind"><label><input type="radio" name="kind" value="personal" checked>Частное лицо</label><label><input type="radio" name="kind" value="agency">Агентство</label></div>') +
+          '<div class="stack" id="agency"' + (inviteOnly ? '' : ' hidden') + '>' +
           select("role", "Роль в агентстве", roleOptions, "agent") +
           '<div id="company" hidden>' +
           input("agency", "Название агентства") +
+          (inviteOnly ? input("setupCode", "Секретный код создания руководителя", "", "password", 'autocomplete="off"') : "") +
           '</div><div id="join">' +
-          input("invite", "Код приглашения") +
+          input("invite", "Код приглашения", "", "text", inviteOnly ? "required" : "") +
           "</div></div>"
         : "") +
       input(
@@ -254,7 +256,7 @@ function auth(m = "login", step = null) {
       (login
         ? '<small class="legacy">До привязки телефона можно ввести прежнюю почту.</small>'
         : "") +
-      (reg
+      (reg && !inviteOnly
         ? input(
             "email",
             "Почта для двухфакторного входа · необязательно",
@@ -264,7 +266,7 @@ function auth(m = "login", step = null) {
           )
         : "") +
       (m === "forgot"
-        ? ""
+        ? (inviteOnly ? input("code", "Код восстановления от руководителя", "", "password", "required") + input("password", "Новый пароль", "", "password", 'required minlength="10" autocomplete="new-password"') : "")
         : '<div><div class="row"><label for="pw">Пароль</label>' +
           (login ? btn("auth", "Забыли пароль?", "", "text", "forgot") : "") +
           '</div><div class="field">' +
@@ -299,9 +301,9 @@ function auth(m = "login", step = null) {
     (login
       ? "Войдите в рабочее пространство"
       : reg
-        ? "Создайте личный аккаунт или присоединитесь к команде"
+        ? (inviteOnly ? "Регистрация сотрудников по приглашению" : "Создайте личный аккаунт или присоединитесь к команде")
         : m === "forgot"
-          ? "Отправим код на привязанный номер"
+          ? (inviteOnly ? "Запросите одноразовый код у руководителя. SMS не требуется." : "Отправим код на привязанный номер")
           : "") +
     '</p><form data-form="auth">' +
     fields +
@@ -309,10 +311,10 @@ function auth(m = "login", step = null) {
     (step
       ? "Подтвердить"
       : reg
-        ? "Продолжить"
+        ? (inviteOnly ? "Зарегистрироваться" : "Продолжить")
         : login
           ? "Войти"
-          : "Получить код") +
+          : (inviteOnly ? "Сменить пароль" : "Получить код")) +
     icon("ArrowRight", 21) +
     "</button></form><footer>" +
     (login
@@ -2574,17 +2576,17 @@ async function profile() {
             ? btn("role", "Выбрать роль", "Users", "soft")
             : "") +
           (isHead()
-            ? btn("invite", "Пригласить сотрудника", "Plus", "soft")
+            ? btn("invite", "Пригласить сотрудника", "Plus", "soft") + (inviteOnly ? btn("issueReset", "Восстановить пароль сотрудника", "KeyRound", "soft") : "")
             : "") +
           (me.phone
             ? input("phone", "Номер телефона", me.phone, "tel", "readonly")
             : btn("bind", "Привязать телефон", "Phone")) +
-          '<div class="row flex">' +
+          ((!inviteOnly || me.twofa) ? '<div class="row flex">' +
           esc(me.email || "Двухфакторный вход") +
           (me.twofa
             ? btn("unbind", "Отключить 2FA", "", "text")
             : btn("email", "Подключить почту", "", "text")) +
-          "</div>" +
+          "</div>" : '<small>Вход по телефону и паролю, без SMS и почты.</small>') +
           select("theme", "Оформление", themes, s.theme || ls.theme) +
           select(
             "zone",
@@ -2596,10 +2598,7 @@ async function profile() {
           "<details><summary>Уведомления" +
           icon("ChevronDown") +
           '</summary><div class="stack inside">' +
-          check("sms", "Уведомления по SMS", s.sms) +
-          (me.smsReady
-            ? ""
-            : "<small>SMS-провайдер не подключён. В локальном режиме сообщения записываются на сервере.</small>") +
+          (me.smsReady || !inviteOnly ? check("sms", "Уведомления по SMS", s.sms) : "<small>SMS отключены. Уведомления доступны в приложении.</small>") +
           kinds
             .map((k) => check("notify", k, !s.mute?.includes(k), k))
             .join("") +
@@ -2673,6 +2672,7 @@ async function submit(f) {
       if (mode === "confirm") d.challenge = authStep.challenge;
       const r = await api("auth/" + mode, d);
       if (r.challenge) return auth("confirm", r);
+      if (mode === "forgot" && r.reset) { auth("login"); notify("Пароль изменён. Войдите с новым паролем."); return; }
       if (!linkKey) history.replaceState(null, "", "/");
       return boot();
     }
@@ -2697,10 +2697,16 @@ async function submit(f) {
       );
       return;
     }
+    case "issueReset": {
+      const r = await api("account/issueReset", d);
+      popup("Код восстановления", "<p>Передайте сотруднику лично. Код одноразовый и действует 1 час.</p>" + input("inviteCode", "Код", r.code, "text", "readonly") + btn("copyCode", "Копировать", "Copy", "primary"));
+      return;
+    }
     case "email":
     case "bind":
     case "unbind": {
       authStep = await api("account/" + f.dataset.form, d);
+      if (authStep.profile) { modal.close(); return boot(); }
       popup(
         "Подтверждение",
         form("verifyProfile", codeForm(authStep), "Подтвердить"),
@@ -2806,6 +2812,7 @@ document.addEventListener("change", (e) => {
     $("#join").hidden = chief;
     $("[name=agency]").required = agency && chief;
     $("[name=invite]").required = agency && !chief;
+    if ($("[name=setupCode]")) $("[name=setupCode]").required = agency && chief;
   }
   if (t.dataset.task) {
     const task = taskItems.find((x) => x.id === t.dataset.task);
@@ -3183,11 +3190,12 @@ async function act(a, v, b) {
         form(
           "role",
           select("role", "Роль", [
-            ["personal", "Частное лицо"],
+            ...(!inviteOnly ? [["personal", "Частное лицо"]] : []),
             ...roleOptions,
           ]) +
             input("agency", "Название агентства для главного руководителя") +
             input("invite", "Код для руководителя или агента") +
+            (inviteOnly ? input("setupCode", "Секретный код создания главного руководителя", "", "password") : "") +
             input("old", "Текущий пароль", "", "password", "required"),
           "Установить роль",
         ),
@@ -3206,6 +3214,8 @@ async function act(a, v, b) {
           "Создать код",
         ),
       );
+    case "issueReset":
+      return popup("Восстановление пароля сотрудника", form("issueReset", input("phone", "Телефон сотрудника", "", "tel", "required") + input("old", "Ваш текущий пароль", "", "password", "required"), "Создать код"));
     case "copyCode":
       await navigator.clipboard.writeText($("[name=inviteCode]").value);
       return notify("Код скопирован");
@@ -3581,4 +3591,5 @@ async function manageFeed(kind, revoke) {
       "<small>Сохраните ссылку в надёжном месте. Любой, у кого она есть, видит данные этой подписки.</small></div>",
   );
 }
+try { inviteOnly = (await api("auth/config")).inviteOnly; } catch {}
 await boot();
